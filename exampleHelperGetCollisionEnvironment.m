@@ -65,6 +65,9 @@ end
 if graspState == false
     % New box is spawned when the old box is dropped off i.e. when the graspState is false
     if ID < maxNumOfBoxes
+        collisionArray{ID+4}.X = boxDim(1);
+        collisionArray{ID+4}.Y = boxDim(2);
+        collisionArray{ID+4}.Z = boxDim(3);
         collisionArray{ID+4}.Pose = trvec2tform(boxPosition);
     end
     % Simultaneously update the position of the dropped box
@@ -75,6 +78,9 @@ if graspState == false
         % doesn't silently drift whenever box sizes vary between calls.
         prevBoxDim = boxDimHistory(ID,:);   % box (ID-1) -> index ID (1-based, since ID starts at 0)
         droppedBoxPoseUpdate = exampleHelperPalletArrangement(ID-1,palletDim,palletLoc,prevBoxDim);
+        collisionArray{ID+3}.X = prevBoxDim(1);
+        collisionArray{ID+3}.Y = prevBoxDim(2);
+        collisionArray{ID+3}.Z = prevBoxDim(3);
         collisionArray{ID+3}.Pose = trvec2tform(droppedBoxPoseUpdate);
     end
 end

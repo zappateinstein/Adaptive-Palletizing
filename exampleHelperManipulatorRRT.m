@@ -20,6 +20,8 @@ NUMPATHSAMPLES = 200;
 % works for both the 0.5 m (original) and 0.7 m pedestal scenes.
 robot = exampleHelperSetUpCobot(baseLoc(3) + baseDim(3)/2 + 0.01);
 % Attach the Box to the end-effector if the grasp is active
+dGripperGap = 0.11;
+CLEAR = exampleHelperClearance();
 if graspState == true
     boxCenter = rigidBody('boxCenter','MaxNumCollisions',1);
     boxCenterJnt = rigidBodyJoint('boxCenterJoint','fixed');
@@ -28,10 +30,12 @@ if graspState == true
     L = boxDim(1);
     W = boxDim(2);
     H = boxDim(3);
-    dGripperGap = 0.11;
     d = dGripperGap + (H/2);
     clearance = 0.01;
-    cBox = collisionBox(1.1*L, H, 1.1*W);
+    % Slightly SMALLER than the real box (not 1.1x larger): the pallet plan
+    % packs boxes edge to edge, so an inflated held box always overlaps its
+    % neighbour at the goal pose and the goal config is rejected.
+    cBox = collisionBox(CLEAR*L, H, CLEAR*W);
     %maxLateralOffset = 0.15;  % meters — cap so offset can't grow unbounded with width
     %lateralOffset = min(W/2 + 0.1, maxLateralOffset);
     cBox.Pose = trvec2tform([0 -(d - clearance) 0]);
@@ -53,7 +57,7 @@ planner = manipulatorRRT(robot,collisionEnv);
 planner.IgnoreSelfCollision = false;
 planner.SkippedSelfCollisions = "Parent";
 planner.MaxConnectionDistance = 0.3;
-planner.ValidationDistance = 0.05;
+planner.ValidationDistance = 0.01;
 
 % For repeatable results, seed the random number generator and store
 % the current seed value.
@@ -109,12 +113,120 @@ for c = 1:2
     end
 end
 
-[planOut, ~] = planner.plan(startConfig(:)',goalConfig(:)');
-shortenedPlan = planner.shorten(planOut, 5);
-numOfInterp = floor((NUMPATHSAMPLES - size(shortenedPlan,1))/(size(shortenedPlan,1)-1));
-interpolatedPlan = planner.interpolate(shortenedPlan,numOfInterp);
+%[planOut, ~] = planner.plan(startConfig(:)',goalConfig(:)');
+planner.MaxIterations = 150;
+SAFE_CLEARANCE = 0.12;
+stackTop = 0;
+Tgoal = getTransform(robot, goalConfig(:)', '4cup_assembly');
+for e = 4:numel(collisionEnv)
+    cE = tform2trvec(collisionEnv{e}.Pose);
+    if all(abs(cE(1:2) - [3 3]) < 0.25)
+        continue;
+    end
+     pG = tform2trvec(Tgoal);
+     halfHeld = max(boxDim(1:2))/2 * CLEAR;
+     if all(abs(cE(1:2) - pG(1:2)) < [collisionEnv{e}.X collisionEnv{e}.Y]/2 + halfHeld + 0.05)
+          stackTop = max(stackTop, cE(3) + collisionEnv{e}.Z/2);
+    end
+end
+% Start the straight-down descent ABOVE every placed box next to the goal,
+% so RRT never has to steer the held box into a narrow slot (very slow).
+APPROACH_HEIGHT = 0;
+if graspState == true
+    pGoal     = tform2trvec(Tgoal);
+    boxBottom = pGoal(3) - dGripperGap - H;     % bottom of the held box at the goal
+     APPROACH_HEIGHT = max(SAFE_CLEARANCE, stackTop + SAFE_CLEARANCE - boxBottom);
+end
+N_DESCENT = max(10, ceil(APPROACH_HEIGHT/0.02));
+ik = inverseKinematics(RigidBodyTree = robot);
+heights = APPROACH_HEIGHT * (N_DESCENT:-1:0)/N_DESCENT;
+descent = zeros(N_DESCENT + 1, NUMDOF);
+descent(end, :) = goalConfig(:)';
+for k = N_DESCENT:-1:1
+    T = trvec2tform([0 0 heights(k)]) * Tgoal;
+    [qk, ikinfo] = ik('4cup_assembly', T, ones(1,6), descent(k+1,:));
+    if ~strcmp(ikinfo.Status, 'success') || max(abs(qk - descent(k+1,:))) > 0.2
+        error('PalletDiag:descent', ...
+            'Box ID %d, graspState=%d: descent IK failed at height %.3f m.', ...
+            double(ID), double(graspState), heights(k));
+    end
+    if any(checkCollision(robot, qk, collisionEnv, SkippedSelfCollisions = "parent"))
+        error('PalletDiag:descent', 'Box ID %d, graspState = %d: approach config %.2f m above goal is in collision', ...
+               double(ID), double(graspState), heights(k));
+    end
+    descent(k,:) = qk;
+end
+
+Tstart = getTransform(robot, startConfig(:)', '4cup_assembly');
+pstart = tform2trvec(Tstart);
+if graspState == true
+   lowest = pstart(3) - dGripperGap - H;
+else
+   lowest = pstart(3) - dGripperGap;
+end
+retreat = startConfig(:)';
+RETREAT_HEIGHT = max(0, stackTop + SAFE_CLEARANCE - lowest);
+N_RETREAT = 0;
+if RETREAT_HEIGHT > 0
+    N_RETREAT = max(10, ceil(RETREAT_HEIGHT/0.02));
+end
+retreat = startConfig(:)';
+if N_RETREAT > 0
+    retreat = zeros(N_RETREAT + 1, NUMDOF);
+    retreat(1,:) = startConfig(:)';
+    for k = 2:1:N_RETREAT+1
+        T = trvec2tform([0 0 RETREAT_HEIGHT*(k-1)/N_RETREAT]) * Tstart;
+        [qk, ikinfo] = ik('4cup_assembly', T, ones(1,6), retreat(k-1,:));
+        if ~strcmp(ikinfo.Status,'success') || any(checkCollision(robot,qk,collisionEnv,SkippedSelfCollisions="parent"))
+            error('PalletDiag:retreat','Box ID %d, graspState=%d: retreat IK failed or collided.',double(ID),double(graspState));
+        end
+        retreat(k,:) = qk;
+    end
+end
+
+MAX_ATTEMPTS = 3;
+badSample = -1;                      % -1: no path found yet, 0: path is clean
+for attempt = 1:MAX_ATTEMPTS
+    rng(attempt - 1);                % different, still repeatable, tree each attempt
+    [planOut, solnInfo] = planner.plan(retreat(end,:), descent(1,:));
+    if ~solnInfo.IsPathFound, continue; end
+    shortenedPlan = planner.shorten(planOut, 5);
+    numOfInterp = floor((NUMPATHSAMPLES - size(shortenedPlan,1) - N_DESCENT - N_RETREAT)/(size(shortenedPlan,1)-1));
+    interpolatedPlan = [retreat(1:end-1,:); planner.interpolate(shortenedPlan,numOfInterp); descent(2:end,:)];
+    badSample = 0;
+    for k = 1:size(interpolatedPlan,1)
+        if any(checkCollision(robot, interpolatedPlan(k,:), collisionEnv, SkippedSelfCollisions="parent"))
+            badSample = k; break
+        end
+    end
+    if badSample == 0, break; end    % clean path -> done
+end
+if badSample == -1
+    error('PalletDiag:noPath', 'Box ID %d, graspState = %d: RRT found no path in %d attempts', ...
+          double(ID), double(graspState), MAX_ATTEMPTS);
+elseif badSample > 0
+    % Record what collides so it can be inspected (same format as the start/goal check)
+    q = interpolatedPlan(badSample,:);
+    [~, sepDist] = checkCollision(robot, q, collisionEnv, SkippedSelfCollisions="parent", Exhaustive="on");
+    pairs = {};
+    [r,c] = find(isnan(sepDist(:,1:N+1)));
+    for p = 1:numel(r), if r(p) < c(p), pairs{end+1} = sprintf('%s <-> %s', names{r(p)}, names{c(p)}); end, end %#ok<AGROW>
+    [r,c] = find(isnan(sepDist(:,N+2:end)));
+    for p = 1:numel(r), pairs{end+1} = sprintf('%s <-> %s', names{r(p)}, envNames{c(p)}); end %#ok<AGROW>
+    assignin('base','rrtFailure', struct('which','path','ID',double(ID),'graspState',logical(graspState), ...
+        'sample',badSample,'configDeg',rad2deg(q),'startConfigDeg',rad2deg(startConfig(:)'), ...
+        'goalConfigDeg',rad2deg(goalConfig(:)'),'collidingPairs',{pairs}));
+    error('PalletDiag:pathCheck', 'Box ID %d, graspState=%d: sample %d collides after %d attempts (%s). Details in base variable rrtFailure.', ...
+          double(ID), double(graspState), badSample, MAX_ATTEMPTS, strjoin(pairs,'; '));
+end
 numComputedSamples = size(interpolatedPlan,1);
 
+for k = 1:numComputedSamples
+    if any(checkCollision(robot, interpolatedPlan(k,:), collisionEnv, SkippedSelfCollisions="parent"))
+        error('PalletDiag:pathCheck', 'Box ID %d, graspState=%d: sample %d of the final path collides',...
+              double(ID), double(graspState),k);
+    end
+end
 % Move the samples into one of fixed dimension
 fixedDimInterpPlan = zeros(NUMDOF, NUMPATHSAMPLES);
 fixedDimInterpPlan(:,1:numComputedSamples) = interpolatedPlan(1:numComputedSamples,:)';

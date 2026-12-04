@@ -1,0 +1,1131 @@
+function plan = computePalletPlan(data, options)
+%COMPUTEPALLETPLAN Pallet Loading Problem following Gzara, Elhedhli & Yildiz (2020)
+%   plan = computePalletPlan(data) builds pallets with the layer based method
+%   of the paper (EJOR 287, sections 3.1 to 3.4). data has one row per box:
+%   [ID L W H m X_start Y_start Z_start].
+%
+%   Method (one batch of BatchSize boxes at a time, section 3.4):
+%     1. 30 % load-bearing groups (section 3.3)
+%     2. Pool of layers (section 3.1):
+%        a. warm start: every group x every MaxRects rule (Jylanki, 2010)
+%        b. column generation: restricted master problem (linprog) gives the
+%           dual price of each box; the pricing problem, a knapsack per
+%           group and per layer height (intlinprog), proposes a layer with
+%           negative reduced cost; MaxRects checks it can be placed
+%        c. at bin construction: layers < 50 % discarded, pool sorted by
+%           density then average load-bearing limit (3.3), a box in at
+%           most 3 layers
+%     4. Pallets built one at a time: the first layer of the pool that fits
+%        (height, weight), is supported (70 % / 4 corners, 3.2) and respects
+%        load bearing (graph, 3.3) is placed; layers sharing a box are
+%        removed from the pool; when none fits, a new pallet is started.
+%        A layer that is not supported is first spaced on the layer below
+%        with the SOCP model [SMLSOCP] of section 3.2 (coneprog), then its
+%        real support is checked again.
+%     5. Leftover boxes placed with an extreme point heuristic, alternating
+%        short and tall boxes (sections 3.1 and 3.4)
+%   SOCP spacing: for the intended supporters of each box (boxes it already
+%   overlaps, else the nearest one), s = xmax - xmin, so s equals the real
+%   overlap side. This tightens the paper's relaxation, in which s is only
+%   bounded from below and the solver can report support that does not exist.
+%   Implementation details not described in the paper: a one-box layer is
+%   added for every box not covered by the warm start, so the master problem
+%   is feasible (these layers are < 50 % and never reach the pallets); boxes
+%   of a group must have the same height (10 mm), which keeps the layers
+%   uniform in height.
+%   Column generation needs the Optimization Toolbox (linprog, intlinprog);
+%   without it the warm-start pool is used.
+%
+%   Name-value options:
+%     BatchSize       - number of boxes planned together (paper: 400)  (20)
+%     PalletW         - pallet size along x [m]                        (0.8)
+%     PalletD         - pallet size along y [m]                        (1.2)
+%     MaxPalletWeight - [kg]                                           (1000)
+%     MaxPalletHeight - [m]                                            (0.8)
+%     AllowRotation   - allow 90 deg rotation of boxes                 (true)
+%     MinLayerDensity - layers below this density are discarded        (0.5)
+%     Verbose         - print progress                                 (true)
+%
+%   plan fields:
+%     results  - [ID pallet x y z w d h rot], one row per placed box, in
+%                PLACEMENT order. (x,y,z) is the lower corner of the box in
+%                the pallet frame (origin = pallet corner, z = 0 on the deck).
+%     order    - row indices into data, in placement order
+%     placedLL - load-bearing limit of each placed box [kg], same rows as results
+%     loadOn   - load resting on each placed box [kg], same rows as results
+%     rejected - IDs of boxes that can never be palletized
+%     numPallets
+%     rules, ruleWins    - placement rules and how many placed layers each produced
+%     discardedLayers    - layers removed from the pool (density < MinLayerDensity)
+%     rejectWeightHeight - layer refusals because of pallet weight or height
+%     rejectSupport      - layer refusals because of vertical support (even after spacing)
+%     rejectLoad         - layer refusals because of load bearing
+%     spacedLayers       - layers made stable by SOCP spacing (section 3.2)
+%     leftoverBoxes      - boxes placed by the extreme point heuristic
+arguments
+    data (:,8) double
+    options.BatchSize (1,1) double = 20
+    options.PalletW (1,1) double = 0.8
+    options.PalletD (1,1) double = 1.2
+    options.MaxPalletWeight (1,1) double = 1000
+    options.MaxPalletHeight (1,1) double = 0.8
+    options.AllowRotation (1,1) logical = true
+    options.MinLayerDensity (1,1) double = 0.5
+    options.Verbose (1,1) logical = true
+    options.PalletOrigin (1,2) double = [-0.4 0.1]
+    options.PalletAxes (1,2) double = [-1 -1]
+    options.RobotXY (1,2) double = [0 0]
+    options.ReachMin (1,1) double = 0.5
+    options.ReachMax (1,1) double = 1.25
+    options.Clearance (1,1) double = 1.1
+end
+
+n = options.BatchSize;
+palletW = options.PalletW;
+palletD = options.PalletD;
+MAX_PALLET_WEIGHT = options.MaxPalletWeight;
+MAX_PALLET_HEIGHT = options.MaxPalletHeight;
+tol = 1e-9;
+
+rules = {'BSSF', 'BLSF', 'BAF', 'BL'};   % MaxRects placement rules (Jylanki, 2010)
+ruleWins = zeros(1, numel(rules));
+discardedLayers = 0;
+rejectWeightHeight = 0;
+rejectSupport = 0;
+rejectLoad = 0;
+rejectReach = 0;
+spacedLayers = 0;
+leftoverBoxes = 0;
+
+% Reproducible draws without changing the caller's random stream
+prevRng = rng('default');
+restoreRng = onCleanup(@() rng(prevRng)); %#ok<NASGU>
+
+% Boxes in arrival (planogram) order
+boxes = struct('ID', num2cell(data(:,1)), 'L', num2cell(data(:,2)), ...
+               'W', num2cell(data(:,3)), 'H', num2cell(data(:,4)), ...
+               'm', num2cell(data(:,5)), 'row', num2cell((1:size(data,1))'));
+
+% Placement state (one row per placed box in every vector)
+results  = zeros(0, 9);     % [ID pallet x y z w d h rot]
+order    = zeros(0, 1);
+placedLL = zeros(0, 1);     % load-bearing limit [kg]
+placedM  = zeros(0, 1);     % mass [kg]
+loadOn   = zeros(0, 1);     % load resting on the box [kg]
+rejected = [];
+
+palletID = 1;
+current_pallet_height = 0;  % top of the last layer of the current pallet [m]
+i = 1;
+
+while i <= length(boxes)
+
+    %% 1. Next batch of n boxes (section 3.4)
+    batch = struct([]);
+    while length(batch) < n && i <= length(boxes)
+        box = boxes(i);
+        i = i + 1;
+
+        % Reject on arrival: box can never be palletized
+        if options.AllowRotation
+            fitsFootprint = max(box.L, box.W) <= max(palletW, palletD) + tol && ...
+                            min(box.L, box.W) <= min(palletW, palletD) + tol;
+        else
+            fitsFootprint = box.L <= palletW + tol && box.W <= palletD + tol;
+        end
+        if ~fitsFootprint || box.H > MAX_PALLET_HEIGHT + tol || box.m > MAX_PALLET_WEIGHT
+            rejected(end+1) = box.ID; %#ok<AGROW>
+            if options.Verbose
+                fprintf('Box %d rejected on arrival (%.2f x %.2f x %.2f m, %.1f kg)\n', ...
+                        box.ID, box.L, box.W, box.H, box.m);
+            end
+            continue;
+        end
+
+        box.area = box.L * box.W;
+        box.density = box.m / (box.area * box.H);            % kg/m^3 = g/dm^3
+        box.load_capacity = sampleLoadCapacity(box.density); % kg/m^2 (Table 3)
+        box.load_limit = box.load_capacity * box.area;       % kg
+        box.L_blk = options.Clearance * box.L;
+        box.W_blk = options.Clearance * box.W;
+        box.area_blk = box.L_blk * box.W_blk;
+
+        if isempty(batch)
+            batch = box;
+        else
+            batch(end+1) = box; %#ok<AGROW>
+        end
+    end
+    if isempty(batch)
+        break;   % only rejected boxes were left
+    end
+
+    % Each batch is a separate problem: start on an empty pallet
+    if any(results(:, 2) == palletID)
+        palletID = palletID + 1;
+        current_pallet_height = 0;
+    end
+    firstPallet = palletID;
+
+    %% 2. Groups by load-bearing limit (30 % rule, section 3.3)
+    subgroups = {};
+    [~, idxLL] = sort([batch.load_limit], 'descend');
+    for k = idxLL
+        placed = false;
+        for g = 1:length(subgroups)
+            group_avg = mean([batch(subgroups{g}).load_limit]);
+            groupH = [batch(subgroups{g}).H, batch(k).H];
+            if abs(batch(k).load_limit - group_avg) < 0.30 * group_avg && ...
+               (max(groupH) - min(groupH)) <= 0.01 + tol
+                subgroups{g}(end+1) = k;
+                placed = true;
+                break;
+            end
+        end
+        if ~placed
+            subgroups{end+1} = k; %#ok<AGROW>
+        end
+    end
+
+    %% 3. Pool of layers (section 3.1), then sort (section 3.3)
+    % 3a. Warm start: MaxRects layers, every group x every rule
+    pool = generatePool(batch, subgroups, rules, palletW, palletD, ...
+                        options.AllowRotation);
+    nWarm = numel(pool);
+
+    % 3b. Column generation: master (linprog) + pricing (intlinprog)
+    if exist('intlinprog', 'file') == 2
+        pool = columnGeneration(batch, pool, subgroups, palletW, palletD, ...
+                                options.AllowRotation, options.Verbose);
+    end
+    nCG = numel(pool);
+
+    % 3c. Bin-construction pool: < 50 % discarded, sorted, 3-layer limit
+    [pool, nDisc] = finishPool(pool, numel(batch), options.MinLayerDensity);
+    discardedLayers = discardedLayers + nDisc;
+    if options.Verbose
+        fprintf(['Batch of %d boxes, %d groups | warm start %d layers | after column ' ...
+                 'generation %d | discarded (< %.0f %%) %d | final pool %d\n'], ...
+                numel(batch), numel(subgroups), nWarm, nCG, ...
+                100 * options.MinLayerDensity, nDisc, numel(pool));
+    end
+
+    %% 4. Build pallets from the pool (sections 3.2, 3.3, 3.4)
+    isPlaced = false(1, numel(batch));
+    while ~isempty(pool)
+        layerPlaced = false;
+        z = current_pallet_height;
+        palletMass = sum(placedM(results(:, 2) == palletID));
+
+        for c = 1:numel(pool)
+            L = pool(c);
+
+            % a. Pallet height and weight
+            if z + L.h > MAX_PALLET_HEIGHT + tol || palletMass + L.m > MAX_PALLET_WEIGHT
+                rejectWeightHeight = rejectWeightHeight + 1;
+                continue;
+            end
+
+            % b. Vertical support: 70 % or 4 corners, SOCP spacing if needed (3.2)
+            if z > tol
+                isBelow = results(:, 2) == palletID & ...
+                          abs(results(:, 5) + results(:, 8) - z) <= 0.01;
+                sup = results(isBelow, [3 4 6 7]);
+                if ~all(isReachable(L.pos, options))
+                    rejectReach = rejectReach + 1;
+                    continue;
+                end
+                if ~isLayerStable(L.pos, sup, z)
+                    [newPos, ok] = spaceLayer(L.pos, sup, palletW, palletD);
+                    if ~all(isReachable(newPos, options))
+                        rejectReach = rejectReach + 1;
+                        continue;
+                    end
+                    if ok && isLayerStable(newPos, sup, z)
+                        L.pos = newPos;
+                        spacedLayers = spacedLayers + 1;
+                    else
+                        rejectSupport = rejectSupport + 1;
+                        continue;
+                    end
+                end
+            end
+
+            % c. Load bearing with the graph update (section 3.3)
+            loadNew = loadOn;
+            for b = 1:numel(L.members)
+                loadNew = addLoad(loadNew, results, L.pos(b, :), ...
+                                  batch(L.members(b)).m, palletID, z);
+            end
+            if any(loadNew > placedLL + tol)
+                rejectLoad = rejectLoad + 1;
+                continue;
+            end
+
+            % d. Accept the layer
+            loadOn = loadNew;              % BEFORE appending the new boxes
+            for b = 1:numel(L.members)
+                bx = batch(L.members(b));
+                results(end+1, :) = [bx.ID, palletID, L.pos(b, 1), L.pos(b, 2), z, ...
+                                     L.pos(b, 3), L.pos(b, 4), bx.H, L.rot(b)]; %#ok<AGROW>
+                order(end+1, 1)    = bx.row;        %#ok<AGROW>
+                placedLL(end+1, 1) = bx.load_limit; %#ok<AGROW>
+                placedM(end+1, 1)  = bx.m;          %#ok<AGROW>
+                loadOn(end+1, 1)   = 0;             %#ok<AGROW>
+            end
+            isPlaced(L.members) = true;
+            current_pallet_height = z + L.h;
+            ruleWins(L.rule) = ruleWins(L.rule) + 1;
+            if options.Verbose
+                fprintf('Pallet %d, z = %.2f m: %d boxes, density %.0f %%, rule %s\n', ...
+                        palletID, z, numel(L.members), 100 * L.dens, rules{L.rule});
+            end
+
+            % e. Remove every layer sharing a box with the placed one (3.2)
+            pool = pool(arrayfun(@(P) ~any(isPlaced(P.members)), pool));
+            layerPlaced = true;
+            break;   % pool changed: restart from the best remaining layer
+        end
+
+        if ~layerPlaced
+            if z <= tol
+                pool(1) = [];   % fails even on an empty pallet: can never be placed
+            else
+                % "When no more layers can be placed, a new pallet is started"
+                palletID = palletID + 1;
+                current_pallet_height = 0;
+                if options.Verbose
+                    disp('No layer can be placed -> new pallet');
+                end
+            end
+        end
+    end
+
+    %% 5. Leftover boxes: extreme points, short/tall alternation (3.1, 3.4)
+    left = find(~isPlaced);
+    if ~isempty(left)
+        [~, s] = sort([batch(left).H]);       % short ... tall
+        left = left(s);
+        alt = zeros(1, numel(left));
+        lo = 1;  hi = numel(left);
+        for k = 1:numel(left)                 % short, tall, short, tall, ...
+            if mod(k, 2) == 1
+                alt(k) = left(lo);  lo = lo + 1;
+            else
+                alt(k) = left(hi);  hi = hi - 1;
+            end
+        end
+
+        for k = alt
+            bx = batch(k);
+            [p, pos, zb, rot, loadNew] = findExtremePoint(bx, results, placedLL, ...
+                placedM, loadOn, firstPallet:palletID, palletW, palletD, ...
+                MAX_PALLET_HEIGHT, MAX_PALLET_WEIGHT, options.AllowRotation, options);
+            if isempty(p)                     % nowhere: new pallet, on the deck
+                palletID = palletID + 1;
+                current_pallet_height = 0;
+                [p, pos, zb, rot, loadNew] = findExtremePoint(bx, results, placedLL, ...
+                    placedM, loadOn, palletID, palletW, palletD, ...
+                    MAX_PALLET_HEIGHT, MAX_PALLET_WEIGHT, options.AllowRotation, options);
+            end
+            if isempty(p)
+                rejected(end+1) = bx.ID; %#ok<AGROW>
+                if options.Verbose
+                    fprintf('Box %d rejected: no reachable position\n', bx.ID);
+                end
+                continue;
+            end
+            loadOn = loadNew;
+            results(end+1, :) = [bx.ID, p, pos(1), pos(2), zb, pos(3), pos(4), bx.H, rot]; %#ok<AGROW>
+            order(end+1, 1)    = bx.row;        %#ok<AGROW>
+            placedLL(end+1, 1) = bx.load_limit; %#ok<AGROW>
+            placedM(end+1, 1)  = bx.m;          %#ok<AGROW>
+            loadOn(end+1, 1)   = 0;             %#ok<AGROW>
+            leftoverBoxes = leftoverBoxes + 1;
+            if p == palletID
+                current_pallet_height = max(current_pallet_height, zb + bx.H);
+            end
+            if options.Verbose
+                fprintf('Leftover box %d -> pallet %d at (%.2f, %.2f, %.2f)\n', ...
+                        bx.ID, p, pos(1), pos(2), zb);
+            end
+        end
+    end
+end
+
+plan.results = results;
+plan.order = order;
+plan.placedLL = placedLL;
+plan.loadOn = loadOn;
+plan.rejected = rejected;
+if isempty(results)
+    plan.numPallets = 0;
+else
+    plan.numPallets = max(results(:, 2));
+end
+plan.palletW = palletW;
+plan.palletD = palletD;
+plan.rules = rules;
+plan.ruleWins = ruleWins;
+plan.discardedLayers = discardedLayers;
+plan.rejectWeightHeight = rejectWeightHeight;
+plan.rejectSupport = rejectSupport;
+plan.rejectLoad = rejectLoad;
+plan.rejectReach = rejectReach;
+plan.spacedLayers = spacedLayers;
+plan.leftoverBoxes = leftoverBoxes;
+poses = palletToWorld(plan.results, [-0.4 0.1], [-1 -1], 0.144);
+writematrix(poses, "place_poses.csv");
+fprintf('number of boxes rejected because it cannot reach: %d\n', plan.rejectReach);
+end
+
+
+%% ===================== Local functions =====================
+
+function pool = generatePool(batch, subgroups, rules, palletW, palletD, ...
+                                          allowRotation)
+% Warm-start pool (section 3.1): one MaxRects layer per group and per
+% placement rule, duplicates removed. No density filter and no sort here:
+% they are applied at bin construction by finishPool, after column generation.
+pool = struct('members', {}, 'pos', {}, 'rot', {}, 'dens', {}, ...
+              'lb', {}, 'h', {}, 'm', {}, 'rule', {});
+
+for g = 1:numel(subgroups)
+    % MaxRects: boxes sorted in decreasing order of their area (section 3.1)
+    [~, idx] = sort([batch(subgroups{g}).area], 'descend');
+    members = subgroups{g}(idx);
+
+    for r = 1:numel(rules)
+        [idxIn, pos, rot, dens] = buildLayer(batch(members), palletW, palletD, ...
+                                             allowRotation, rules{r});
+        if isempty(idxIn)
+            continue;
+        end
+        sel = members(idxIn);
+        layer = struct('members', sel, 'pos', pos, 'rot', rot, 'dens', dens, ...
+                       'lb', mean([batch(sel).load_limit]), ...
+                       'h', max([batch(sel).H]), 'm', sum([batch(sel).m]), 'rule', r);
+
+        duplicate = false;
+        for k = 1:numel(pool)
+            if sameLayer(layer, pool(k), 1e-9)
+                duplicate = true;
+                break;
+            end
+        end
+        if ~duplicate
+            pool(end+1) = layer; %#ok<AGROW>
+        end
+    end
+end
+end
+
+function tf = sameLayer(A, B, tol)
+% True if two layers contain the same boxes at the same positions
+tf = false;
+[membersA, ia] = sort(A.members);
+[membersB, ib] = sort(B.members);
+if ~isequal(membersA(:), membersB(:))
+    return;
+end
+posA = A.pos(ia, :);
+posB = B.pos(ib, :);
+tf = all(abs(posA(:) - posB(:)) < tol);
+end
+
+function [idxIn, pos, rot, dens] = buildLayer(groupBoxes, palletW, palletD, allowRotation, rule)
+% MaxRects with the placement rule given by RULE, optional 90 deg rotation.
+% groupBoxes must already be sorted by decreasing area (section 3.1).
+% idxIn : positions (in groupBoxes) of the placed boxes, in placement order
+% pos   : [x y w d] of each placed box, same order as idxIn
+% dens  : sum(w*d) / (palletW*palletD)  (density as defined in section 3.1)
+tol = 1e-9;
+F = [0 0 palletW palletD];          % free rectangles [x y w d]
+idxIn = [];  pos = zeros(0, 4);  rot = [];
+nOrient = 1 + double(allowRotation);
+for k = 1:numel(groupBoxes)
+    best = [];  best1 = inf;  best2 = inf;
+    realDims = [groupBoxes(k).L groupBoxes(k).W;     % orientation 0
+                groupBoxes(k).W groupBoxes(k).L];    % orientation 1
+    dims = [groupBoxes(k).L_blk groupBoxes(k).W_blk;     % orientation 0
+            groupBoxes(k).W_blk groupBoxes(k).L_blk];    % orientation 1
+    for r = 1:nOrient
+        w_blk = dims(r, 1);  d_blk = dims(r, 2);
+        w_real = realDims(r,1); d_real = realDims(r,2);
+        for f = 1:size(F, 1)
+            if w_blk <= F(f, 3) + tol && d_blk <= F(f, 4) + tol
+                [s1, s2] = ruleScores(rule, w_blk, d_blk, F(f, :));
+                if s1 < best1 - tol || (abs(s1 - best1) <= tol && s2 < best2 - tol)
+                    best1 = s1;
+                    best2 = s2;
+                    best = [F(f, 1) F(f, 2) w_blk d_blk r-1];
+                    best_real = [F(f, 1)-(w_blk - w_real)/2 F(f, 2)-(d_blk - d_real)/2 w_blk d_blk r-1];
+                end
+            end
+        end
+    end
+    if isempty(best)
+        continue;   % does not fit in this layer
+    end
+    idxIn(end+1) = k;            %#ok<AGROW>
+    pos(end+1, :) = [best(1) best(2) best(3)/options.Clearance best(4)/options.Clearance];   %#ok<AGROW>
+    rot(end+1) = best(5);        %#ok<AGROW>
+    F = splitFreeRects(F, best(1:4));
+end
+dens = sum(pos(:, 3) .* pos(:, 4)) / (palletW * palletD);
+end
+
+function [s1, s2] = ruleScores(rule, w, d, fr)
+% Scores of placing a w x d box at the corner of free rectangle fr = [x y w d].
+% Smaller is better; s2 breaks ties.
+leftW = fr(3) - w;
+leftD = fr(4) - d;
+switch rule
+    case 'BSSF'                          % Best Short Side Fit
+        s1 = min(leftW, leftD);   s2 = max(leftW, leftD);
+    case 'BLSF'                          % Best Long Side Fit
+        s1 = max(leftW, leftD);   s2 = min(leftW, leftD);
+    case 'BAF'                           % Best Area Fit
+        s1 = fr(3) * fr(4) - w * d;   s2 = min(leftW, leftD);
+    case 'BL'                            % Bottom-Left
+        s1 = fr(2) + d;           s2 = fr(1);
+    otherwise
+        error('computePalletPlan:unknownRule', 'Unknown rule: %s', rule);
+end
+end
+
+function F = splitFreeRects(F, b)
+% Split every free rectangle overlapped by box b = [x y w d]
+tol = 1e-9;
+newF = zeros(0, 4);
+for f = 1:size(F, 1)
+    r = F(f, :);
+    noOverlap = b(1) >= r(1)+r(3)-tol || b(1)+b(3) <= r(1)+tol || ...
+                b(2) >= r(2)+r(4)-tol || b(2)+b(4) <= r(2)+tol;
+    if noOverlap
+        newF(end+1, :) = r; %#ok<AGROW>
+        continue;
+    end
+    if b(1) > r(1) + tol                    % left piece
+        newF(end+1, :) = [r(1) r(2) b(1)-r(1) r(4)]; %#ok<AGROW>
+    end
+    if b(1)+b(3) < r(1)+r(3) - tol          % right piece
+        newF(end+1, :) = [b(1)+b(3) r(2) r(1)+r(3)-b(1)-b(3) r(4)]; %#ok<AGROW>
+    end
+    if b(2) > r(2) + tol                    % front piece
+        newF(end+1, :) = [r(1) r(2) r(3) b(2)-r(2)]; %#ok<AGROW>
+    end
+    if b(2)+b(4) < r(2)+r(4) - tol          % back piece
+        newF(end+1, :) = [r(1) b(2)+b(4) r(3) r(2)+r(4)-b(2)-b(4)]; %#ok<AGROW>
+    end
+end
+% Remove rectangles fully contained in another one (keep one copy of duplicates)
+keep = true(size(newF, 1), 1);
+for a = 1:size(newF, 1)
+    for c = 1:size(newF, 1)
+        if a ~= c && keep(c) && isInside(newF(a,:), newF(c,:))
+            sameRect = all(abs(newF(a,:) - newF(c,:)) < tol);
+            if ~sameRect || c < a
+                keep(a) = false;
+                break;
+            end
+        end
+    end
+end
+F = newF(keep, :);
+end
+
+function tf = isInside(a, b)
+% True if rectangle a lies entirely inside rectangle b
+tol = 1e-9;
+tf = a(1) >= b(1) - tol && a(2) >= b(2) - tol && ...
+     a(1) + a(3) <= b(1) + b(3) + tol && a(2) + a(4) <= b(2) + b(4) + tol;
+end
+
+function cap = sampleLoadCapacity(density)
+% Load capacity [kg/m^2] following Table 3 (section 4): first draw the trend
+% line with its probability, then draw the value from that line.
+% Section 2, Curve 4 (Gamma(127.49,100)) is excluded: its parameters give
+% implausible values; the remaining probabilities are renormalized.
+u = rand;
+if density < 434.64                                   % Section 1
+    if u < 0.1684
+        cap = 250;                                    % Line 1
+    elseif u < 0.1684 + 0.2433
+        cap = gamrnd(5.698, 142.857);                 % Curve 1
+    elseif u < 0.1684 + 0.2433 + 0.2748
+        cap = gamrnd(4.589, 142.857);                 % Curve 2
+    else
+        cap = gamrnd(12.324, 37.037);                 % Curve 3
+    end
+elseif density < 617.56                               % Section 2
+    if u < 5 / (5 + 29.27)
+        cap = 2000;                                   % Line 3
+    else
+        cap = lognrnd(6.944, 0.143);                  % Curve 5
+    end
+else                                                  % Section 3
+    if u < 0.0485
+        cap = 2500;                                   % Line 2
+    elseif u < 0.0485 + 0.8102
+        cap = 2000;                                   % Line 3
+    else
+        cap = lognrnd(6.944, 0.143);                  % Curve 5
+    end
+end
+end
+
+function [stable, ratio] = isBoxStable(pos, supporters, z_new)
+%ISBOXSTABLE Vertical support test (section 3.2)
+%   pos        : [x y w d] of the box to test (already oriented)
+%   supporters : N x 4 matrix [x y w d], one row per box whose TOP is at z_new
+%   z_new      : height of the bottom face of the tested box [m]
+%   stable     : true if >= 70 % of the base is supported OR the 4 corners are
+tol = 1e-9;
+if z_new <= tol                  % on the pallet deck
+    stable = true;
+    ratio  = 1;
+    return;
+end
+corners = [pos(1)          pos(2);
+           pos(1) + pos(3) pos(2);
+           pos(1)          pos(2) + pos(4);
+           pos(1) + pos(3) pos(2) + pos(4)];
+cornerOK = false(4, 1);
+overlap_area = 0;
+for j = 1:size(supporters, 1)
+    b = supporters(j, :);
+    overlapX = max(0, min(pos(1) + pos(3), b(1) + b(3)) - max(pos(1), b(1)));
+    overlapY = max(0, min(pos(2) + pos(4), b(2) + b(4)) - max(pos(2), b(2)));
+    overlap_area = overlap_area + overlapX * overlapY;
+    inX = corners(:, 1) >= b(1) - tol & corners(:, 1) <= b(1) + b(3) + tol;
+    inY = corners(:, 2) >= b(2) - tol & corners(:, 2) <= b(2) + b(4) + tol;
+    cornerOK = cornerOK | (inX & inY);
+end
+ratio  = overlap_area / (pos(3) * pos(4));
+stable = (ratio >= 0.7 - 1e-6) || all(cornerOK);
+end
+
+function ok = isLayerStable(pos, supporters, z_layer)
+% True if every box of the layer is supported (70 % or 4 corners)
+ok = true;
+for b = 1:size(pos, 1)
+    if ~isBoxStable(pos(b, :), supporters, z_layer)
+        ok = false;
+        return;
+    end
+end
+end
+
+function loadOn = addLoad(loadOn, results, pos, mass, palletID, z)
+% Load-bearing graph update (section 3.3): the mass of a box resting at height
+% z is shared among its supporters in proportion to the SUPPORTED area
+% (shares sum to 100 %), then passed down recursively to the deck.
+tol = 1e-9;
+if z <= tol
+    return;                      % the deck carries the load
+end
+supIdx = find(results(:, 2) == palletID & ...
+              abs(results(:, 5) + results(:, 8) - z) <= 0.01);
+overlapAreas = zeros(numel(supIdx), 1);
+for k = 1:numel(supIdx)
+    b = results(supIdx(k), [3 4 6 7]);
+    overlapX = max(0, min(pos(1)+pos(3), b(1)+b(3)) - max(pos(1), b(1)));
+    overlapY = max(0, min(pos(2)+pos(4), b(2)+b(4)) - max(pos(2), b(2)));
+    overlapAreas(k) = overlapX * overlapY;
+end
+totalOverlap = sum(overlapAreas);
+if totalOverlap <= tol
+    error('addLoad:NoSupport', 'No supporting box found at z = %.3f m', z);
+end
+for k = 1:numel(supIdx)
+    if overlapAreas(k) <= tol
+        continue;
+    end
+    j = supIdx(k);
+    transferred = overlapAreas(k) / totalOverlap * mass;
+    loadOn(j) = loadOn(j) + transferred;
+    loadOn = addLoad(loadOn, results, results(j, [3 4 6 7]), transferred, ...
+                     palletID, results(j, 5));
+end
+end
+
+function [p, pos, zb, rot, loadNew] = findExtremePoint(bx, results, placedLL, placedM, ...
+    loadOn, pallets, palletW, palletD, maxH, maxW, allowRotation, opts)
+% Extreme point heuristic (Crainic et al., 2008) used for leftover boxes.
+% Candidate points of a pallet: the deck corner and, for every placed box,
+% (x+w, y, z), (x, y+d, z) and (x, y, z+h). Points are tried lowest first
+% (z, then y, then x). A position is accepted if it is inside the pallet,
+% below the height limit, within the weight limit, does not overlap another
+% box, is supported (70 % / 4 corners) and respects load bearing.
+% Returns p = [] if the box fits on none of the given pallets.
+tol = 1e-9;
+p = [];  pos = [];  zb = [];  rot = [];  loadNew = loadOn;
+dims = [bx.L bx.W; bx.W bx.L];
+nOrient = 1 + double(allowRotation);
+
+for pal = pallets
+    onP = find(results(:, 2) == pal);
+    if sum(placedM(onP)) + bx.m > maxW
+        continue;
+    end
+    R = results(onP, :);
+    pts = [0 0 0];
+    for k = 1:size(R, 1)
+        pts = [pts; R(k,3)+R(k,6) R(k,4) R(k,5); ...
+                    R(k,3) R(k,4)+R(k,7) R(k,5); ...
+                    R(k,3) R(k,4) R(k,5)+R(k,8)]; %#ok<AGROW>
+    end
+    pts = unique(pts, 'rows');
+    pts = sortrows(pts, [3 2 1]);
+
+    for q = 1:size(pts, 1)
+        x = pts(q, 1);  y = pts(q, 2);  z = pts(q, 3);
+        for r = 1:nOrient
+            w = dims(r, 1);  d = dims(r, 2);
+            if x + w > palletW + tol || y + d > palletD + tol || z + bx.H > maxH + tol
+                continue;
+            end
+            if ~isReachable([x y w d], opts)
+                continue;
+            end
+            % No overlap with the boxes of this pallet (3D)
+            ov = R(:,3) < x + w - tol & x < R(:,3) + R(:,6) - tol & ...
+                 R(:,4) < y + d - tol & y < R(:,4) + R(:,7) - tol & ...
+                 R(:,5) < z + bx.H - tol & z < R(:,5) + R(:,8) - tol;
+            if any(ov)
+                continue;
+            end
+            % Vertical support
+            if z > tol
+                isBelow = abs(R(:,5) + R(:,8) - z) <= 0.01;
+                if ~isBoxStable([x y w d], R(isBelow, [3 4 6 7]), z)
+                    continue;
+                end
+            end
+            % Load bearing
+            ln = addLoad(loadOn, results, [x y w d], bx.m, pal, z);
+            if any(ln > placedLL + tol)
+                continue;
+            end
+            p = pal;  pos = [x y w d];  zb = z;  rot = r - 1;  loadNew = ln;
+            return;
+        end
+    end
+end
+end
+
+function [newPos, ok] = spaceLayer(topPos, botPos, palletW, palletD)
+% SOCP spacing of a layer on the layer below (section 3.2, [SMLSOCP])
+% topPos : nT x 4 [x y w d] of the layer to place (relative order kept)
+% botPos : nB x 4 [x y w d] of the supporting boxes (fixed)
+% Variables: cx, cy of each top box, then for each pair (i, j):
+%   [xmax xmin ymax ymin sx sy]
+% Tightening of the paper's relaxation: for the intended supporters J of a
+% top box, s = xmax - xmin (and y), so s equals the real overlap side; for
+% the other pairs s = 0. The caller checks the real support afterwards.
+newPos = topPos;  ok = false;
+if exist('coneprog', 'file') ~= 2 || isempty(botPos)
+    return;                                   % no Optimization Toolbox
+end
+nT = size(topPos, 1);
+nB = size(botPos, 1);
+nVar = 2*nT + 6*nT*nB;
+iCx = @(i) i;
+iCy = @(i) nT + i;
+iP  = @(i, j, k) 2*nT + ((i-1)*nB + (j-1))*6 + k;  % k: 1 xmax 2 xmin 3 ymax 4 ymin 5 sx 6 sy
+
+f  = zeros(nVar, 1);
+lb = zeros(nVar, 1);                          % (26)
+ub = inf(nVar, 1);
+rows = [];  cols = [];  vals = [];  bvec = [];  r = 0;
+
+for i = 1:nT
+    p  = topPos(i, :);
+    wi = p(3);  di = p(4);
+
+    % Intended supporters: bottom boxes overlapped now, else the nearest one
+    J = find(rectOverlap(p, botPos) > 1e-9);
+    if isempty(J)
+        ci = p(1:2) + p(3:4)/2;
+        cb = botPos(:, 1:2) + botPos(:, 3:4)/2;
+        [~, J] = min(sum((cb - ci).^2, 2));
+    end
+
+    for j = 1:nB
+        bx = botPos(j, 1);  by = botPos(j, 2);  wj = botPos(j, 3);  dj = botPos(j, 4);
+        sx = iP(i, j, 5);  sy = iP(i, j, 6);
+        f([sx sy]) = 1;                       % objective: overlap perimeter
+
+        [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, [iP(i,j,1) iCx(i)], [1 -1], wi);  % (16)
+        [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, iP(i,j,1), 1, bx + wj);           % (17)
+        [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, [iCx(i) iP(i,j,2)], [1 -1], 0);   % (18)
+        [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, iP(i,j,2), -1, -bx);              % (19)
+        [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, [iP(i,j,3) iCy(i)], [1 -1], di);  % (20)
+        [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, iP(i,j,3), 1, by + dj);           % (21)
+        [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, [iCy(i) iP(i,j,4)], [1 -1], 0);   % (22)
+        [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, iP(i,j,4), -1, -by);              % (23)
+
+        if ismember(j, J)
+            % (24)-(25): s >= xmax - xmin, s >= ymax - ymin
+            [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, ...
+                [iP(i,j,1) iP(i,j,2) sx], [1 -1 -1], 0);
+            [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, ...
+                [iP(i,j,3) iP(i,j,4) sy], [1 -1 -1], 0);
+            % Tightening: s <= xmax - xmin, s <= ymax - ymin (s = real overlap side)
+            [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, ...
+                [sx iP(i,j,1) iP(i,j,2)], [1 -1 1], 0);
+            [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, ...
+                [sy iP(i,j,3) iP(i,j,4)], [1 -1 1], 0);
+        else
+            ub([sx sy]) = 0;                  % not a supporter: no overlap counted
+        end
+    end
+end
+
+% (12)-(13) Keep the relative order of the boxes of the layer
+for i = 1:nT
+    for k = 1:nT
+        if i == k
+            continue;
+        end
+        if topPos(i,1) + topPos(i,3) <= topPos(k,1) + 1e-9          % i left of k
+            [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, ...
+                [iCx(i) iCx(k)], [1 -1], -topPos(i,3));
+        end
+        if topPos(i,2) + topPos(i,4) <= topPos(k,2) + 1e-9          % i in front of k
+            [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, ...
+                [iCy(i) iCy(k)], [1 -1], -topPos(i,4));
+        end
+    end
+end
+A = sparse(rows, cols, vals, r, nVar);
+
+% (14)-(15) Boxes stay on the pallet
+for i = 1:nT
+    ub(iCx(i)) = palletW - topPos(i,3);
+    ub(iCy(i)) = palletD - topPos(i,4);
+end
+
+% (27) Second-order cone, one per top box i (relaxed 70 % support):
+%   || [sx_i1 - sy_i1, ..., sx_inB - sy_inB, sqrt(2.8 w_i d_i)] ||  <=  sum_j (sx_ij + sy_ij)
+% MATLAB form: || Ac*x - bc || <= dc'*x - gamma
+for i = 1:nT
+    Ac = zeros(nB + 1, nVar);
+    bc = zeros(nB + 1, 1);
+    dc = zeros(nVar, 1);
+    for j = 1:nB
+        Ac(j, iP(i, j, 5)) =  1;      % + sx_ij
+        Ac(j, iP(i, j, 6)) = -1;      % - sy_ij
+        dc(iP(i, j, 5)) = 1;          % sum of sx_ij
+        dc(iP(i, j, 6)) = 1;          % sum of sy_ij
+    end
+    bc(end) = -sqrt(2.8 * topPos(i,3) * topPos(i,4));   % last row: +sqrt(2.8 w d)
+    soc(i) = secondordercone(Ac, bc, dc, 0); %#ok<AGROW>
+end
+
+opts = optimoptions('coneprog', 'Display', 'off');
+[x, ~, exitflag] = coneprog(f, soc, A, bvec, [], [], lb, ub, opts);
+if exitflag <= 0
+    return;                                   % no spacing gives enough support
+end
+newPos = [x(1:nT) x(nT+1:2*nT) topPos(:,3) topPos(:,4)];
+ok = true;
+end
+
+function [rows, cols, vals, bvec, r] = addRow(rows, cols, vals, bvec, r, c, v, rhs)
+% Add one inequality  sum(v .* x(c)) <= rhs  to the sparse lists
+r = r + 1;
+rows = [rows, r * ones(1, numel(c))];
+cols = [cols, c];
+vals = [vals, v];
+bvec(r, 1) = rhs;
+end
+
+function a = rectOverlap(p, B)
+% Overlap area of rectangle p = [x y w d] with every row of B
+ox = max(0, min(p(1)+p(3), B(:,1)+B(:,3)) - max(p(1), B(:,1)));
+oy = max(0, min(p(2)+p(4), B(:,2)+B(:,4)) - max(p(2), B(:,2)));
+a = ox .* oy;
+end
+
+
+function [alpha, lambdaBox] = solveMaster(pool, nBoxes)
+% Restricted master problem [RMP] (section 3.1), linear relaxation:
+%   min sum(o_l alpha_l)  s.t.  sum_l z_il alpha_l >= 1 for every box i, alpha >= 0
+% lambdaBox: dual price of the covering constraint of each box.
+
+nLayers = numel(pool);
+
+% STEP 1: Construct membership matrix
+Z = zeros(nBoxes, nLayers);
+
+for l = 1:nLayers
+
+    members = pool(l).members;
+
+    for i = 1:nBoxes
+        if any(members == i)
+            Z(i,l) = 1;
+        end
+    end
+
+end  % End of the loop constructing Z
+
+% STEP 2: Objective vector
+f = [pool.h]';
+
+% STEP 3: Inequality constraints
+A = -Z;
+b = -ones(nBoxes,1);
+
+% STEP 4: Lower bounds
+lb = zeros(nLayers,1);
+
+% STEP 5: Check whether all boxes are covered
+uncovered = find(sum(Z,2) == 0);
+
+if ~isempty(uncovered)
+    error('Some boxes have no candidate layer: %s', ...
+        mat2str(uncovered'));
+end
+
+% STEP 6: Solve linear program
+optionsLP = optimoptions('linprog','Display','off');
+
+[alpha, ~, exitflag, ~, lambda] = linprog( ...
+    f, A, b, [], [], lb, [], optionsLP);
+
+if exitflag <= 0
+    error('Master problem was not solved successfully.');
+end
+
+% STEP 7: Extract dual prices
+lambdaBox = lambda.ineqlin;
+
+
+end
+
+function [selected, reducedCost] = solvePricing(batch, lambdaBox, palletW, palletD)
+% Relaxed pricing problem (section 3.1): placement constraints (4)-(10)
+% ignored. For each possible layer height o, choose the boxes with h <= o
+% that maximise sum(lambda_i) under the area limit sum(w d) <= W D.
+% reducedCost = o - sum(lambda_i). A tiny cost per box (1e-6) avoids
+% adding boxes whose dual price is zero.
+nBoxes = numel(batch);
+selected = [];
+reducedCost = inf;
+
+areas = [batch.area]';
+heights = [batch.H]';
+optionsIP = optimoptions('intlinprog', 'Display', 'off');
+
+for o = unique(heights)'
+    f = -lambdaBox + 1e-6;                    % maximise sum(lambda) -> minimise -sum
+    A = areas';  b = palletW * palletD;       % area of the layer <= pallet area
+    lb = zeros(nBoxes, 1);  ub = ones(nBoxes, 1);
+    ub(heights > o) = 0;                      % only boxes not taller than o
+    [z, fval, exitflag] = intlinprog(f, 1:nBoxes, A, b, [], [], lb, ub, optionsIP);
+    if exitflag <= 0
+        continue;
+    end
+    cost = o + fval;                          % o - sum(lambda_i) (+ tiny cost)
+    if cost < reducedCost
+        reducedCost = cost;
+        selected = find(z > 0.5);
+    end
+end
+end
+
+
+function [newLayer, feasible] = checkCandidate( ...
+    batch, selected, palletW, palletD, allowRotation)
+% Geometric check of a pricing candidate (section 3.1): the selected boxes
+% are sorted by decreasing area and placed with MaxRects using every rule.
+% The densest layer is kept; it may contain only part of the selected boxes
+% (partial layer), its reduced cost is recomputed by the caller.
+newLayer = [];
+feasible = false;
+
+% Sort the selected boxes by decreasing area (MaxRects order)
+selectedBoxes = batch(selected);
+[~, idx] = sort([selectedBoxes.area], 'descend');
+selectedBoxes = selectedBoxes(idx);
+selected = selected(idx);
+
+rules = {'BSSF', 'BLSF', 'BAF', 'BL'};
+bestDens = -inf;
+for r = 1:numel(rules)
+    [idxIn, pos, rot, dens] = buildLayer(selectedBoxes, palletW, palletD, ...
+                                         allowRotation, rules{r});
+    if ~isempty(idxIn) && dens > bestDens
+        feasible = true;
+        bestDens = dens;
+        newLayer = struct('members', selected(idxIn), 'pos', pos, 'rot', rot, ...
+                          'dens', dens, ...
+                          'lb', mean([selectedBoxes(idxIn).load_limit]), ...
+                          'h', max([selectedBoxes(idxIn).H]), ...
+                          'm', sum([selectedBoxes(idxIn).m]), 'rule', r);
+    end
+end
+end
+
+
+function pool = columnGeneration( ...
+    batch, pool, subgroups, palletW, palletD, allowRotation, verbose)
+% Column generation (section 3.1): iterate between the restricted master
+% problem [RMP] (linprog, dual prices of the boxes) and the pricing problem
+% (knapsack per group and per layer height, intlinprog). A layer is added
+% when its reduced cost  h - sum(lambda_i)  is negative; stop when none is.
+
+nBoxes = numel(batch);
+
+maxIter = 50;
+tol = 1e-6;
+
+% STEP 0: Ensure every box appears in the master
+covered = false(nBoxes,1);
+
+for k = 1:numel(pool)
+    covered(pool(k).members) = true;
+end
+
+uncovered = find(~covered);
+
+for i = uncovered'
+
+    [singleLayer, feasible] = checkCandidate( ...
+        batch, i, palletW, palletD, allowRotation);
+
+    if feasible
+        pool(end+1) = singleLayer;
+    else
+        error('Unable to create a singleton layer for box %d', i);
+    end
+
+end
+
+for iter = 1:maxIter
+
+    % STEP 1: Solve restricted master problem
+    [alpha, lambdaBox] = solveMaster(pool, nBoxes);
+
+    % STEP 2: Search all load-bearing subgroups
+    bestCost = inf;
+    bestLayer = [];
+
+    for g = 1:numel(subgroups)
+
+        % STEP 2.1: Extract subgroup indices
+        groupIndices = subgroups{g};
+
+        % STEP 2.2: Extract subgroup boxes
+        groupBatch = batch(groupIndices);
+
+        % STEP 2.3: Extract subgroup dual prices
+        groupLambda = lambdaBox(groupIndices);
+
+        % STEP 2.4: Solve pricing problem
+        [selectedLocal, cost] = solvePricing( ...
+            groupBatch, groupLambda, palletW, palletD);
+        if isempty(selectedLocal) || cost >= -tol
+            continue;
+        end
+
+        % STEP 2.5: Convert local indices to batch indices
+        selected = groupIndices(selectedLocal);
+        [newLayer, feasible] = checkCandidate( ...
+            batch, selected, palletW, palletD, allowRotation);
+        
+        % STEP 2.6: Verify geometry
+        if ~feasible
+           continue;
+        end
+
+        % STEP 2.7: Check for duplicate columns
+        duplicate = false;
+
+        for k = 1:numel(pool)
+
+           if isequal(sort(newLayer.members(:)), ...
+               sort(pool(k).members(:)))
+              duplicate = true;
+              break;
+           end
+
+        end
+
+        if duplicate
+           continue;
+        end
+
+        % STEP 2.8: Calculate actual reduced cost
+        actualCost = newLayer.h - ...
+                     sum(lambdaBox(newLayer.members));
+
+        % STEP 2.9: Keep the best improving candidate
+        if actualCost < -tol && actualCost < bestCost
+           bestCost = actualCost;
+           bestLayer = newLayer; 
+        end
+
+    end
+    % STEP 3: Add best layer or stop
+    if isempty(bestLayer)
+        if verbose
+            fprintf('Column generation stopped at iteration %d\n', iter);
+        end
+        break;
+    end
+    pool(end+1) = bestLayer; %#ok<AGROW>
+    if verbose
+        fprintf('Iteration %d: added layer with %d boxes, reduced cost = %.6f\n', ...
+                iter, numel(bestLayer.members), bestCost);
+    end
+end
+end
+
+
+function [pool, discarded] = finishPool(pool, nBoxes, minDensity)
+% Pool for bin construction (sections 3.1, 3.3): discard layers below
+% minDensity, sort by density then load bearing, a box in at most 3 layers.
+keepDens = [pool.dens] >= minDensity;
+discarded = sum(~keepDens);
+pool = pool(keepDens);
+if isempty(pool)
+    return;
+end
+
+% Sort: density first, then average load-bearing limit (both decreasing)
+[~, idx] = sortrows([[pool.dens]' [pool.lb]'], [-1 -2]);
+pool = pool(idx);
+
+% A box may belong to at most 3 layers (best layers keep their boxes)
+occurrences = zeros(1, nBoxes);
+keep = false(1, numel(pool));
+for k = 1:numel(pool)
+    ids = pool(k).members;
+    if all(occurrences(ids) < 3)
+        keep(k) = true;
+        occurrences(ids) = occurrences(ids) + 1;
+    end
+end
+pool = pool(keep);
+end
+
+function ok = isReachable(pos, opts)
+cx = opts.PalletOrigin(1) + opts.PalletAxes(1) * (pos(:,1) + (pos(:,3)/2));
+cy = opts.PalletOrigin(2) + opts.PalletAxes(2) * (pos(:,2) + (pos(:,4)/2));
+r = hypot(cx - opts.RobotXY(1), cy - opts.RobotXY(2));
+ok = r >= opts.ReachMin & r <= opts.ReachMax;
+end
+
+function poses = palletToWorld(results, origin, axesDir,deckZ)
+xc = results(:,3) + results(:,6)/2;
+yc = results(:,4) + results(:,7)/2;
+xw = origin(1) + axesDir(1) * xc;
+yw = origin(2) + axesDir(2) * yc;
+zw  = deckZ + results(:,5) + results(:,8);       % top face of the box
+yaw = results(:,9) * pi/2;                       % 0 or 90 degrees
+poses = [results(:,1:2) xw yw zw yaw];
+end

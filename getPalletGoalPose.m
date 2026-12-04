@@ -17,7 +17,7 @@ function bloc = getPalletGoalPose(ID, bDim)
         bDimSLWorld = double([bDim bDim bDim])';
     end
     
-    bLoc = exampleHelperPalletArrangement(ID,pLocSLWorld,pDimSLWorld,bDimSLWorld);
+    bLoc = exampleHelperPalletArrangement(ID,pDimSLWorld,pLocSLWorld,bDimSLWorld);
     bloc = double(bLoc)';
       
 end

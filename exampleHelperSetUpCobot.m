@@ -6,7 +6,7 @@ function rbt = exampleHelperSetUpCobot(baseHeight)
 %   example scene (0.5 m pedestal) uses 0.51.
 
 
-baseHeight = 0.71;
+baseHeight = 0.81;
 % Setup the rigidBodyTree
 rbt = rigidBodyTree(MaxNumBodies=14,DataFormat="row");
 rbt.BaseName = 'world';
