@@ -1,40 +1,39 @@
-function [data, palletPlacement, plan] = exampleHelperLoadPalletPlan(boxFile)
+function [data, palletPlacement, plan, arrival, pickList, planRejected] = exampleHelperLoadPalletPlan(boxFile)
 %EXAMPLEHELPERLOADPALLETPLAN Read the box list and plan the pallet for Simulink
-%   [data, palletPlacement] = exampleHelperLoadPalletPlan('boxes.xlsx') runs
-%   computePalletPlan on the boxes and returns:
-%     data            - box rows [ID L W H m X Y Z] reordered into PLACEMENT
-%                       order, so Simulink box id k (0-based) is data(k+1,:)
-%     palletPlacement - [x y z w d h] per row of data: lower corner of the
-%                       box in the pallet frame and its footprint/height
 %
-%   The cobot places every box with the same gripper yaw, so a box the
-%   plan rotates by 90 deg is spawned already rotated: its L and W columns
-%   in data are set to the plan footprint (w along x, d along y).
-%   The scene has a single pallet, so only pallet 1 is simulated.
+% [data, palletPlacement, plan] = exampleHelperLoadPalletPlan('boxes.xlsx')
+% runs semionlinePalletizing using a limited conveyor buffer.
+%
+% data - box rows [ID L W H m X Y Z] reordered into PLACEMENT order
+% palletPlacement - [x y z w d h] per row of data
+%
+% The cobot places every box with the same gripper yaw, so a box the
+% plan rotates by 90 degrees is spawned already rotated.
 
 raw = readmatrix(boxFile);
-plan = computePalletPlan(raw, AllowRotation=true);
 
-onFirst = plan.results(:,2) == 1;
-if ~all(onFirst)
-    warning('exampleHelperLoadPalletPlan:extraPallets', ...
-        '%d box(es) need a second pallet and are not simulated: %s', ...
-        nnz(~onFirst), mat2str(plan.results(~onFirst,1)'));
-end
+% Generate the random conveyor arrival order
+seed = 1;
+arrival = generateArrival(raw, seed);
+
+% Run the semi-online planner with a limited buffer
+C = 12;
+maxSlotBox = [0.43 0.30];
+fits = arrival(:,2) <= maxSlotBox(1) & arrival(:,3) <= maxSlotBox(2);
+plan = semionlinePalletizing(arrival(fits,:), BufferSize=C, ...
+        PalletW=0.6, PalletD=0.8, MaxPalletHeight=0.8, Verbose=false);
+pickList     = plan.results(:,1);   % box IDs in placement order
+planRejected = plan.rejected;       % IDs the planner refused
+[~, rows] = ismember(plan.results(:,1), raw(:,1));
 if ~isempty(plan.rejected)
     warning('exampleHelperLoadPalletPlan:rejected', ...
         'Box(es) rejected and not simulated: %s', mat2str(plan.rejected));
 end
 
-%data = raw(plan.order(onFirst), :);
-%palletPlacement = plan.results(onFirst, 3:9);
-idx = find(onFirst);
-R = plan.results(idx, :);
-dist = hypot(-0.4 - (R(:,3) + R(:,6)/2), 0.1 - (R(:,4) + R(:,7)/2));
-[~, s] = sortrows([round(R(:,5), 3), -dist]);
-idx = idx(s);
-data = raw(plan.order(idx), :);
-palletPlacement = plan.results(idx, 3:9);
-% Spawn each box with the footprint the plan uses (handles rotated boxes)
-data(:, 2:3) = palletPlacement(:, 4:5);
+data = raw(rows, :);
+palletPlacement = [plan.results(:,3:9) plan.results(:,2)];
+if plan.numPallets > 2
+    warning('exampleHelperLoadPalletPlan:pallets', ...
+        'Plan uses %d pallets, only 2 stations', plan.numPallets);
+end
 end

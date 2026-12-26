@@ -1,4 +1,4 @@
-function collisionArraySubset = exampleHelperGetCollisionEnvironment(ID,graspState,boxDim,boxPosition,maxNumOfBoxes,baseLoc,baseDim,benchDim,benchLoc,palletDim,palletLoc)
+function collisionArraySubset = exampleHelperGetCollisionEnvironment(ID,graspState,boxDim,boxPosition,maxNumOfBoxes,baseLoc,baseDim,benchDim,benchLoc,palletDim,palletLoc,tableBLoc,tableBDim,pallet2Loc,pallet2Dim)
 %exampleHelperGetCollisionEnvironment Set up the collision environment for the planner
 
 %   Copyright 2024 The MathWorks, Inc.
@@ -24,7 +24,7 @@ if isempty(collisionArray)
     
     % Initialize a cell array of collisionBoxes placed away from the robot
     for i=coder.unroll(1:130)
-        if i<=maxNumOfBoxes+3
+        if i<=maxNumOfBoxes+5
         % In the initialization loop:
         collisionArray{end+1} = collisionBox(boxDim(1),boxDim(2),boxDim(3),Pose=trvec2tform([3,3,0]));
         end
@@ -49,13 +49,23 @@ if isempty(collisionArray)
     collisionArray{3}.Y = palletDim(2);
     collisionArray{3}.Z = palletDim(3);
     collisionArray{3}.Pose = trvec2tform(palletLoc);
+
+    collisionArray{4}.X = tableBDim(1);
+    collisionArray{4}.Y = tableBDim(2);
+    collisionArray{4}.Z = tableBDim(3);
+    collisionArray{4}.Pose = trvec2tform(tableBLoc);
+
+    collisionArray{5}.X = pallet2Dim(1);
+    collisionArray{5}.Y = pallet2Dim(2);
+    collisionArray{5}.Z = pallet2Dim(3);
+    collisionArray{5}.Pose = trvec2tform(pallet2Loc);
     
     % Update the collisionBox for box0
     % Updating box slot 4:
-    collisionArray{4}.X = boxDim(1);
-    collisionArray{4}.Y = boxDim(2);
-    collisionArray{4}.Z = boxDim(3);
-    collisionArray{4}.Pose = trvec2tform(boxPosition);
+    collisionArray{6}.X = boxDim(1);
+    collisionArray{6}.Y = boxDim(2);
+    collisionArray{6}.Z = boxDim(3);
+    collisionArray{6}.Pose = trvec2tform(boxPosition);
 end
 
 % After the box has been dropped off update the position of the dropped
@@ -65,10 +75,10 @@ end
 if graspState == false
     % New box is spawned when the old box is dropped off i.e. when the graspState is false
     if ID < maxNumOfBoxes
-        collisionArray{ID+4}.X = boxDim(1);
-        collisionArray{ID+4}.Y = boxDim(2);
-        collisionArray{ID+4}.Z = boxDim(3);
-        collisionArray{ID+4}.Pose = trvec2tform(boxPosition);
+        collisionArray{ID+6}.X = boxDim(1);
+        collisionArray{ID+6}.Y = boxDim(2);
+        collisionArray{ID+6}.Z = boxDim(3);
+        collisionArray{ID+6}.Pose = trvec2tform(boxPosition);
     end
     % Simultaneously update the position of the dropped box
     % (There is no dropped box at the first time step)
@@ -77,11 +87,11 @@ if graspState == false
         % current box's dimensions, so its collision-checking position
         % doesn't silently drift whenever box sizes vary between calls.
         prevBoxDim = boxDimHistory(ID,:);   % box (ID-1) -> index ID (1-based, since ID starts at 0)
-        droppedBoxPoseUpdate = exampleHelperPalletArrangement(ID-1,palletDim,palletLoc,prevBoxDim);
-        collisionArray{ID+3}.X = prevBoxDim(1);
-        collisionArray{ID+3}.Y = prevBoxDim(2);
-        collisionArray{ID+3}.Z = prevBoxDim(3);
-        collisionArray{ID+3}.Pose = trvec2tform(droppedBoxPoseUpdate);
+        [droppedBoxPoseUpdate, ~, foot] = exampleHelperPalletArrangement(ID-1,palletDim,palletLoc,prevBoxDim,pallet2Dim,pallet2Loc);
+        collisionArray{ID+5}.X = foot(1);
+        collisionArray{ID+5}.Y = foot(2);
+        collisionArray{ID+5}.Z = prevBoxDim(3);
+        collisionArray{ID+5}.Pose = trvec2tform(droppedBoxPoseUpdate);
     end
 end
 
@@ -89,14 +99,14 @@ end
 % tree and temporarily removed from the environment
 if graspState == true
     if ID < maxNumOfBoxes
-        collisionArray{ID+4}.Pose = trvec2tform([3,3,0]);
+        collisionArray{ID+6}.Pose = trvec2tform([3,3,0]);
     end
 end
 
 % Trim the unused boxes
 collisionArraySubset = cell(1,0);
 for i=coder.unroll(1:130)
-    if i <= min(ID+4, maxNumOfBoxes+3)   % never read past the last box slot
+    if i <= min(ID+6, maxNumOfBoxes+5)   % never read past the last box slot
         collisionArraySubset{end+1} = collisionArray{i};
     end
 end

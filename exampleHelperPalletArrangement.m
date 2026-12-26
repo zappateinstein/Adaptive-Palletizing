@@ -1,4 +1,4 @@
-function goalLoc = exampleHelperPalletArrangement(id,palletDim,palletLoc,boxDim)
+function [goalLoc, placeYaw, foot] = exampleHelperPalletArrangement(id,palletDim,palletLoc,boxDim,pallet2Dim,pallet2Loc)
 %EXAMPLEHELPERPALLETARRANGEMENT computes the position of the current box on the
 % pallet based on its location in the palletizing pattern.
 %   goalLoc is the box CENTER in the Simulink world frame (1x3).
@@ -15,10 +15,11 @@ function goalLoc = exampleHelperPalletArrangement(id,palletDim,palletLoc,boxDim)
 %#codegen
 coder.extrinsic('evalin');
 
-placement = zeros(0,7);   % [x y z w d h rot] = plan.results(:,3:9)
-coder.varsize('placement',[130 7],[1 0]);
+placement = zeros(0,8);   % [x y z w d h rot] = plan.results(:,3:9)
+coder.varsize('placement',[130 8],[1 0]);
 hasPlan = false;
 hasPlan = evalin('base','exist(''palletPlacement'',''var'') == 1');
+placeYaw = 0; foot = boxDim(1:2);
 if hasPlan
     placement = evalin('base','palletPlacement');
 end
@@ -27,12 +28,24 @@ goalLoc = zeros(1,3);
 k = double(id) + 1;
 if hasPlan && k >= 1 && k <= size(placement,1)
     p = placement(k,:);   % [x y z w d h rot]
-    goalLoc(1) = palletLoc(1) + palletDim(1)/2 - p(1) - p(4)/2;
-    goalLoc(2) = palletLoc(2) + palletDim(2)/2 - p(2) - p(5)/2;
+    station = mod(p(8)-1, 2) + 1;
+    zoneDepth = 0.6;
+    if station == 1
+       goalLoc(1) = palletLoc(1) - palletDim(1)/2 - p(1) - p(4)/2 + zoneDepth;
+       goalLoc(2) = palletLoc(2) - palletDim(2)/2 + p(2) + p(5)/2;
+       foot = [p(4) p(5)];
+       placeYaw = p(7)*pi/2;
+    elseif station == 2
+       goalLoc(1) = pallet2Loc(1) - pallet2Dim(1)/2 + p(2) + p(5)/2;
+       goalLoc(2) = pallet2Loc(2) - pallet2Dim(2)/2 - p(1) - p(4)/2 + zoneDepth;
+       foot = [p(5) p(4)];
+       placeYaw = p(7)*pi/2 + pi/2;
+    end
     goalLoc(3) = palletLoc(3) + palletDim(3)/2 + p(3) + p(6)/2;
 else
     goalLoc = gridArrangement(id,palletDim,palletLoc,boxDim);
 end
+placeYaw = mod(placeYaw, pi);
 end
 
 function goalLoc = gridArrangement(id,palletDim,palletLoc,boxDim)

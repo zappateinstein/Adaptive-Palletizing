@@ -4,7 +4,7 @@ function [fixedDimInterpPlan,numComputedSamples] = exampleHelperManipulatorRRT(g
 %
 %
 coder.extrinsic("exampleHelperGetInitActorProp")
-persistent baseLoc baseDim benchLoc benchDim palletDim palletLoc
+persistent baseLoc baseDim benchLoc benchDim palletDim palletLoc tableBLoc tableBDim pallet2Loc pallet2Dim
 if isempty(palletDim)
     baseLoc = zeros(1,3);
     baseDim = zeros(1,3);
@@ -12,7 +12,11 @@ if isempty(palletDim)
     benchDim = zeros(1,3);
     palletLoc = zeros(1,3);
     palletDim = zeros(1,3);
-    [baseLoc,baseDim,benchLoc,benchDim,palletLoc,palletDim] = exampleHelperGetInitActorProp();
+    tableBLoc = zeros(1,3);
+    tableBDim = zeros(1,3);
+    pallet2Loc = zeros(1,3);
+    pallet2Dim = zeros(1,3);
+    [baseLoc,baseDim,benchLoc,benchDim,palletLoc,palletDim, tableBLoc,tableBDim,pallet2Loc, pallet2Dim] = exampleHelperGetInitActorProp();
 end
 NUMDOF = 6;
 NUMPATHSAMPLES = 200;
@@ -21,7 +25,7 @@ NUMPATHSAMPLES = 200;
 robot = exampleHelperSetUpCobot(baseLoc(3) + baseDim(3)/2 + 0.01);
 % Attach the Box to the end-effector if the grasp is active
 dGripperGap = 0.11;
-CLEAR = exampleHelperClearance();
+CLEAR = 1.0;
 if graspState == true
     boxCenter = rigidBody('boxCenter','MaxNumCollisions',1);
     boxCenterJnt = rigidBodyJoint('boxCenterJoint','fixed');
@@ -48,11 +52,17 @@ if graspState == true
  
     addBody(robot,boxCenter,'4cup_assembly')
 end
+data = evalin('base', 'data');
+hMax = max(data(:,4));
+benchbox = collisionBox(benchDim(1), benchDim(2), hMax);
+benchbox.Pose = trvec2tform([benchLoc(1) benchLoc(2) (0.50 + hMax/2)]);
+tableBbox = collisionBox(tableBDim(1), tableBDim(2), hMax);
+tableBbox.Pose = trvec2tform([tableBLoc(1) tableBLoc(2) (0.50 + hMax/2)]);
 % Extract the updated collision environment for the planner
-collisionEnv = exampleHelperGetCollisionEnvironment(ID,graspState,boxDim,boxPosition,maxNumOfBoxes,baseLoc,baseDim,benchDim,benchLoc,palletDim,palletLoc);
-
+collisionEnv = exampleHelperGetCollisionEnvironment(ID,graspState,boxDim,boxPosition,maxNumOfBoxes,baseLoc,baseDim,benchDim,...
+                                                    benchLoc,palletDim,palletLoc,tableBLoc,tableBDim,pallet2Loc, pallet2Dim);
 % Setup the planner
-planner = manipulatorRRT(robot,collisionEnv);
+planner = manipulatorRRT(robot,[collisionEnv {benchbox tableBbox}]);
 
 planner.IgnoreSelfCollision = false;
 planner.SkippedSelfCollisions = "Parent";
@@ -116,6 +126,7 @@ end
 %[planOut, ~] = planner.plan(startConfig(:)',goalConfig(:)');
 planner.MaxIterations = 150;
 SAFE_CLEARANCE = 0.12;
+BUFFER_CLEAR_Z = 0.55 + hMax;
 stackTop = 0;
 Tgoal = getTransform(robot, goalConfig(:)', '4cup_assembly');
 for e = 4:numel(collisionEnv)
@@ -129,13 +140,17 @@ for e = 4:numel(collisionEnv)
           stackTop = max(stackTop, cE(3) + collisionEnv{e}.Z/2);
     end
 end
+%show(collisionEnv)
 % Start the straight-down descent ABOVE every placed box next to the goal,
 % so RRT never has to steer the held box into a narrow slot (very slow).
 APPROACH_HEIGHT = 0;
 if graspState == true
     pGoal     = tform2trvec(Tgoal);
     boxBottom = pGoal(3) - dGripperGap - H;     % bottom of the held box at the goal
-     APPROACH_HEIGHT = max(SAFE_CLEARANCE, stackTop + SAFE_CLEARANCE - boxBottom);
+    APPROACH_HEIGHT = max([SAFE_CLEARANCE, stackTop + SAFE_CLEARANCE - boxBottom, BUFFER_CLEAR_Z - boxBottom]);
+end
+if graspState == false
+    APPROACH_HEIGHT = max(0, BUFFER_CLEAR_Z - Tgoal(3,4) + dGripperGap);
 end
 N_DESCENT = max(10, ceil(APPROACH_HEIGHT/0.02));
 ik = inverseKinematics(RigidBodyTree = robot);
@@ -165,7 +180,11 @@ else
    lowest = pstart(3) - dGripperGap;
 end
 retreat = startConfig(:)';
-RETREAT_HEIGHT = max(0, stackTop + SAFE_CLEARANCE - lowest);
+if graspState == true
+    RETREAT_HEIGHT = max(0, BUFFER_CLEAR_Z - lowest);
+else
+    RETREAT_HEIGHT = max(0, stackTop + SAFE_CLEARANCE - lowest);
+end
 N_RETREAT = 0;
 if RETREAT_HEIGHT > 0
     N_RETREAT = max(10, ceil(RETREAT_HEIGHT/0.02));
